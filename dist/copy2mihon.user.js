@@ -4,6 +4,7 @@
 // @version      0.5.1
 // @description  在浏览器中一键导出拷贝漫画书架订阅与阅读历史至 Mihon / Tachiyomi / Komikku 备份 (.tachibk)，支持双向增量合并
 // @author       Taffy
+// @license      MIT
 // @match        *://*.mangacopy.com/*
 // @match        *://*.copy4000.com/*
 // @match        *://*.2026copy.com/*
