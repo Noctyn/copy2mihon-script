@@ -1,7 +1,11 @@
 {
   "name": "copy2mihon-script",
-  "version": "0.1.0",
+  "version": "0.5.1",
   "description": "Export CopyManga bookshelf and reading history to Mihon backup directly in your browser.",
+  "scripts": {
+    "build": "node -e \"require('fs').copyFileSync('src/copy2mihon.user.js', 'dist/copy2mihon.user.js')\"",
+    "test": "node --test tests/*.test.mjs"
+  },
   "author": "Taffy",
   "license": "MIT",
   "keywords": [

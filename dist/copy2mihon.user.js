@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         copy2mihon - 拷贝漫画转 Mihon 备份工具
 // @namespace    https://github.com/taffy/copy2mihon
-// @version      0.5.0
+// @version      0.5.1
 // @description  在浏览器中一键导出拷贝漫画书架订阅与阅读历史至 Mihon / Tachiyomi / Komikku 备份 (.tachibk)，支持双向增量合并
 // @author       Taffy
 // @match        *://*.mangacopy.com/*
@@ -35,9 +35,10 @@
   const STORAGE_KEY_EXPORT_JSON = "copy2mihon_export_json";
 
   const CONFIG = {
-    PAGE_LIMIT: 30,
+    PAGE_LIMIT: 50,
     MAX_RETRIES: 3,
     MAX_CONCURRENCY: 3,
+    SUBSCRIBE_CONCURRENCY: 2,
     REQUEST_TIMEOUT_MS: 15000,
     INTER_REQUEST_DELAY_MS: 150,
   };
@@ -56,6 +57,9 @@
       repeated BackupPreference backupPreferences = 104;
       repeated BackupSourcePreferences backupSourcePreferences = 105;
       repeated BackupExtensionStore backupExtensionStores = 106;
+      // Komikku passthrough fields.
+      repeated bytes backupSavedSearches = 600;
+      repeated bytes backupFeeds = 610;
     }
 
     message BackupManga {
@@ -87,6 +91,16 @@
       optional bool initialized = 111 [default = false];
       optional bytes memo = 112;
       optional int64 nextUpdate = 113 [default = 0];
+      // Komikku passthrough fields.
+      repeated bytes mergedMangaReferences = 600;
+      optional bytes flatMetadata = 601;
+      optional int32 customStatus = 602;
+      optional string customThumbnailUrl = 603;
+      optional string customTitle = 800;
+      optional string customArtist = 801;
+      optional string customAuthor = 802;
+      optional string customDescription = 804;
+      repeated string customGenre = 805;
     }
 
     message BackupChapter {
@@ -445,7 +459,67 @@
     const rawTitle = comicItem?.name || comicItem?.title || JSON.stringify(comicItem);
     const normalized = repairMojibake(rawTitle).trim().toLowerCase();
     const hex = await sha1Hex(normalized);
-    return `nopathword_${hex.slice(0, 12)}`;
+    return `nopathword_${hex.slice(0, 16)}`;
+  }
+
+  function parseCategoryNames(categoryInput) {
+    if (!categoryInput) return [];
+    const cleaned = String(categoryInput).trim();
+    if (["none", "null", "no", "无", "false", "0", ""].includes(cleaned.toLowerCase())) {
+      return [];
+    }
+    return cleaned.split(",").map(p => p.trim()).filter(Boolean);
+  }
+
+  function formatLocalTimestamp(date = new Date()) {
+    const pad = (n) => String(n).padStart(2, "0");
+    return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}_${pad(date.getHours())}-${pad(date.getMinutes())}`;
+  }
+
+  function extractChapterRef(item, comicData) {
+    const cData = comicData && typeof comicData === "object" ? comicData : ((item && typeof item.comic === "object" && item.comic) || {});
+    const chapter = item && typeof item.chapter === "object" && item.chapter ? item.chapter : {};
+    const lastChapter = cData && typeof cData.last_chapter === "object" && cData.last_chapter ? cData.last_chapter : {};
+    const lastBrowse = item && typeof item.last_browse === "object" && item.last_browse ? item.last_browse : {};
+    const comicBrowse = cData && typeof cData.browse === "object" && cData.browse ? cData.browse : {};
+
+    const rawId =
+      item?.last_chapter_id ||
+      item?.chapter_id ||
+      item?.chapter_uuid ||
+      lastBrowse.last_browse_id ||
+      lastBrowse.chapter_uuid ||
+      lastBrowse.chapter_id ||
+      comicBrowse.chapter_uuid ||
+      comicBrowse.chapter_id ||
+      chapter.uuid ||
+      chapter.id ||
+      lastChapter.uuid ||
+      lastChapter.id ||
+      null;
+
+    const rawName =
+      item?.last_chapter_name ||
+      item?.chapter_name ||
+      lastBrowse.last_browse_name ||
+      lastBrowse.chapter_name ||
+      comicBrowse.chapter_name ||
+      chapter.name ||
+      lastChapter.name ||
+      "";
+
+    const chapterId = rawId ? String(rawId).trim() : null;
+    const chapterName = rawName ? repairMojibake(String(rawName)).trim() : "";
+    return { chUuid: chapterId, chName: chapterName };
+  }
+
+  function extractExplicitReadTime(item) {
+    if (!item || typeof item !== "object") return null;
+    return item.datetime_modifier || item.last_read_time || item.browse_time || item.datetime_updated || null;
+  }
+
+  function extractFallbackTime(item, comic) {
+    return extractExplicitReadTime(item) || comic?.datetime_updated || comic?.datetime_created || null;
   }
 
   async function extractPathWord(item, comicData, fallback = true) {
@@ -515,13 +589,14 @@
   }
 
   // --- Shared record builders (used by both convert & merge paths) ---
-  function makeMangaRecord({ pw, title, author, cover, status, dateAdded, favorite, categories }) {
-    return {
+  function makeMangaRecord({ pw, title, author, description = "", genre = [], cover, status, dateAdded, favorite, categories }) {
+    const rec = {
       source: getSourceIdLong(DEFAULT_COPYMANGA_SOURCE_ID),
       url: `/comic/${pw}`,
       title,
       author,
       artist: author,
+      genre: Array.isArray(genre) ? genre : [],
       status,
       thumbnailUrl: cover,
       dateAdded,
@@ -534,6 +609,8 @@
       history: [],
       memo: EMPTY_MEMO_BYTES
     };
+    if (description) rec.description = description;
+    return rec;
   }
 
   function makeChapterRecord({ url, name, dateFetch, dateUpload, chapterNumber }) {
@@ -598,56 +675,104 @@
       .join(", ");
   }
 
+  function extractGenres(comic) {
+    if (!comic || typeof comic !== "object") return [];
+    const genres = [];
+    const pushName = (v) => {
+      const raw = typeof v === "string" ? v : (v && v.name);
+      const cleaned = raw ? repairMojibake(String(raw)).trim() : "";
+      if (cleaned && !genres.includes(cleaned)) genres.push(cleaned);
+    };
+    if (comic.region) pushName(comic.region);
+    for (const key of ["theme", "tags", "genres", "types", "categories"]) {
+      if (Array.isArray(comic[key])) comic[key].forEach(pushName);
+    }
+    return genres;
+  }
+
   function deriveComicFields(comic) {
     const title = repairMojibake(comic.name || comic.title || "Unknown");
     const author = extractAuthor(comic.author);
+    const description = repairMojibake(comic.brief || comic.description || comic.intro || "").trim();
+    const genre = extractGenres(comic);
     const cover = comic.cover || "";
     const status = normalizeComicStatus(comic.status, comic.status_str);
-    return { title, author, cover, status };
+    return { title, author, description, genre, cover, status };
   }
 
   // --- API Client ---
-  async function fetchWithRetry(url, token, maxRetries = CONFIG.MAX_RETRIES) {
-    const headers = {
-      'Accept': 'application/json, text/plain, */*',
-      'Authorization': `Token ${token}`,
-      'Platform': '2',
-    };
+  function createNonRetryableError(message) {
+    const err = new Error(message);
+    err._nonRetryable = true;
+    return err;
+  }
 
+  async function requestWithRetry(url, fetchOptions = {}, maxRetries = CONFIG.MAX_RETRIES, { responseType = "json", acceptZeroCode = false } = {}) {
     for (let attempt = 1; attempt <= maxRetries; attempt++) {
       const controller = new AbortController();
       const timeoutId = setTimeout(() => controller.abort(), CONFIG.REQUEST_TIMEOUT_MS);
       try {
-        const res = await fetch(url, { headers, method: 'GET', signal: controller.signal });
+        const res = await fetch(url, { ...fetchOptions, signal: controller.signal });
         clearTimeout(timeoutId);
 
         if (res.status === 401 || res.status === 403) {
-          throw new Error(`Token 无效或无权限 (${res.status})，请检查 Token。`);
+          throw createNonRetryableError(`Token 无效或无权限 (${res.status})，请检查 Token。`);
+        }
+        if (res.status === 404) {
+          throw createNonRetryableError(`接口不存在 (404): ${url}`);
+        }
+        if (res.status >= 400 && res.status < 500 && res.status !== 429) {
+          throw createNonRetryableError(`客户端请求错误 (${res.status})`);
         }
         if (res.status === 429) {
-          const wait = Math.min(8000, attempt * 1500) + Math.random() * 500;
-          await sleep(wait);
+          if (attempt >= maxRetries) {
+            throw createNonRetryableError(`请求过于频繁 (429)，请稍后再试。`);
+          }
+          const retryAfterRaw = res.headers?.get?.("retry-after");
+          let waitMs = Math.min(8000, attempt * 1500) + Math.random() * 500;
+          if (retryAfterRaw !== null && retryAfterRaw !== undefined && /^\d+(?:\.\d+)?$/.test(String(retryAfterRaw).trim())) {
+            waitMs = Math.min(30000, Math.max(0, Number(retryAfterRaw) * 1000));
+          }
+          await sleep(waitMs);
           continue;
         }
         if (!res.ok) {
           throw new Error(`HTTP 错误: ${res.status} ${res.statusText}`);
         }
+
+        if (responseType === "text") {
+          return await res.text();
+        }
+
         const data = await res.json();
-        if (data.code && data.code !== 200) {
-          throw new Error(`API 业务错误 (${data.code}): ${data.message || '未知'}`);
+        const codeOk = data.code === undefined || data.code === null || data.code === 200 || (acceptZeroCode && data.code === 0);
+        if (!codeOk) {
+          if (data.code === 401) {
+            throw createNonRetryableError(`Token 无效或已过期 (401): ${data.message || '未知'}`);
+          }
+          throw createNonRetryableError(`API 业务错误 (${data.code}): ${data.message || '未知'}`);
         }
         return data;
       } catch (err) {
         clearTimeout(timeoutId);
-        const isAuthError = err.message && err.message.includes('Token 无效');
-        const isTimeout = err.name === 'AbortError';
-        if (attempt === maxRetries || isAuthError) {
+        const isTimeout = err && err.name === 'AbortError';
+        if (attempt >= maxRetries || (err && err._nonRetryable)) {
           throw isTimeout ? new Error('请求超时，请检查网络后重试。') : err;
         }
         const backoff = Math.min(6000, attempt * 800) + Math.random() * 300;
         await sleep(backoff);
       }
     }
+    throw new Error('请求失败，已达最大重试次数。');
+  }
+
+  function fetchWithRetry(url, token, maxRetries = CONFIG.MAX_RETRIES) {
+    const headers = {
+      'Accept': 'application/json, text/plain, */*',
+      'Authorization': `Token ${token}`,
+      'Platform': '2',
+    };
+    return requestWithRetry(url, { headers, method: 'GET' }, maxRetries, { responseType: 'json' });
   }
 
   // Generic paginated fetcher with a small worker pool: the first page tells
@@ -712,7 +837,14 @@
 
   // --- Data Converter ---
   async function convertToMihonBackup(subscriptions, historyList, categoryName = "拷贝漫画") {
-    const catOrders = categoryName && categoryName.toLowerCase() !== 'none' ? [0] : [];
+    const categoryNames = parseCategoryNames(categoryName);
+    const categories = categoryNames.map((name, idx) => ({
+      name,
+      id: idx + 1,
+      order: idx,
+      flags: 0,
+    }));
+    const catOrders = categories.map(c => c.order);
     const mangaByUrl = new Map();
 
     // 1. Process Subscriptions
@@ -722,18 +854,35 @@
       if (!pw) continue;
       const url = `/comic/${pw}`;
 
-      const { title, author, cover, status } = deriveComicFields(comic);
+      const { title, author, description, genre, cover, status } = deriveComicFields(comic);
       const dateAdded = parseDateTimeToMs(
         item.datetime_modifier || item.datetime_created || item.last_updatetime ||
         comic.datetime_updated || comic.datetime_created,
         Date.now()
       );
 
-      mangaByUrl.set(url, makeMangaRecord({
-        pw, title, author, cover, status, dateAdded,
+      const manga = makeMangaRecord({
+        pw, title, author, description, genre, cover, status, dateAdded,
         favorite: true,
         categories: [...catOrders]
-      }));
+      });
+
+      const { chUuid, chName } = extractChapterRef(item, comic);
+      if (chUuid) {
+        const chUrl = `/comic/${pw}/chapter/${chUuid}`;
+        const readTime = parseDateTimeToMs(extractFallbackTime(item, comic), dateAdded);
+        const label = chName || "阅读历史";
+        manga.chapters = [makeChapterRecord({
+          url: chUrl,
+          name: label,
+          dateFetch: readTime,
+          dateUpload: readTime,
+          chapterNumber: parseChapterNumber(label)
+        })];
+        manga.history = [{ url: chUrl, lastRead: readTime, readDuration: 0 }];
+      }
+
+      mangaByUrl.set(url, manga);
     }
 
     // 2. Process History
@@ -743,23 +892,16 @@
       if (!pw) continue;
       const url = `/comic/${pw}`;
 
-      const chUuid = bItem.chapter_id || bItem.chapter_uuid || bItem.last_chapter_id ||
-        (bItem.chapter && (bItem.chapter.uuid || bItem.chapter.id));
-      const chName = repairMojibake(
-        bItem.chapter_name || bItem.last_chapter_name || (bItem.chapter && bItem.chapter.name) || "阅读历史"
-      ).trim() || "阅读历史";
-      const readTime = parseDateTimeToMs(
-        bItem.datetime_modifier || bItem.last_read_time || bItem.browse_time ||
-        bItem.datetime_updated || comic.datetime_updated || comic.datetime_created,
-        Date.now()
-      );
+      const { chUuid, chName } = extractChapterRef(bItem, comic);
+      const label = chName || "阅读历史";
+      const readTime = parseDateTimeToMs(extractFallbackTime(bItem, comic), Date.now());
       const chUrl = chUuid ? `/comic/${pw}/chapter/${chUuid}` : url;
 
       let manga = mangaByUrl.get(url);
       if (!manga) {
-        const { title, author, cover, status } = deriveComicFields(comic);
+        const { title, author, description, genre, cover, status } = deriveComicFields(comic);
         manga = makeMangaRecord({
-          pw, title, author, cover, status, dateAdded: readTime,
+          pw, title, author, description, genre, cover, status, dateAdded: readTime,
           favorite: false,
           categories: []
         });
@@ -767,15 +909,10 @@
       }
 
       if (chUuid) {
-        const chNum = parseChapterNumber(chName);
-        manga.chapters = [makeChapterRecord({ url: chUrl, name: chName, dateFetch: readTime, dateUpload: readTime, chapterNumber: chNum })];
+        const chNum = parseChapterNumber(label);
+        manga.chapters = [makeChapterRecord({ url: chUrl, name: label, dateFetch: readTime, dateUpload: readTime, chapterNumber: chNum })];
         manga.history = [{ url: chUrl, lastRead: readTime, readDuration: 0 }];
       }
-    }
-
-    const categories = [];
-    if (catOrders.length > 0) {
-      categories.push({ name: categoryName, id: 1, order: 0, flags: 0 });
     }
 
     const sources = [{
@@ -804,22 +941,27 @@
     const sourceList = ownArray(existingBackup, "backupSources");
 
     // 1. Categories
-    let targetCatOrder = null;
-    if (categoryName && categoryName.trim().toLowerCase() !== "none") {
-      const wanted = categoryName.trim().toLowerCase();
-      const existingCat = categoryList.find(c => (c.name || "").trim().toLowerCase() === wanted);
-      if (existingCat) {
-        targetCatOrder = toNumber(existingCat.order);
-      } else {
-        const maxOrder = categoryList.reduce((max, c) => Math.max(max, toNumber(c.order)), -1);
-        const maxId = categoryList.reduce((max, c) => Math.max(max, toNumber(c.id)), 0);
-        targetCatOrder = maxOrder + 1;
-        categoryList.push({
-          name: categoryName.trim(),
-          order: targetCatOrder,
-          id: maxId + 1,
-          flags: 0
-        });
+    const categoryNames = parseCategoryNames(categoryName);
+    const targetCatOrders = [];
+    if (categoryNames.length > 0) {
+      let maxOrder = categoryList.reduce((max, c) => Math.max(max, toNumber(c.order)), -1);
+      let maxId = categoryList.reduce((max, c) => Math.max(max, toNumber(c.id)), 0);
+      for (const name of categoryNames) {
+        const wanted = name.toLowerCase();
+        const existingCat = categoryList.find(c => (c.name || "").trim().toLowerCase() === wanted);
+        if (existingCat) {
+          targetCatOrders.push(toNumber(existingCat.order));
+        } else {
+          maxOrder += 1;
+          maxId += 1;
+          categoryList.push({
+            name,
+            order: maxOrder,
+            id: maxId,
+            flags: 0
+          });
+          targetCatOrders.push(maxOrder);
+        }
       }
     }
 
@@ -875,83 +1017,21 @@
       chapterIndexCache.delete(manga);
     }
 
-    // 3. Merge Subscriptions
-    for (const item of subscriptions) {
-      const comic = item.comic || item;
-      const pw = await extractPathWord(item, comic, true);
-      if (!pw) continue;
-      const pwLower = pw.toLowerCase();
-
-      if (mangaByPathWord.has(pwLower)) {
-        const m = mangaByPathWord.get(pwLower);
-        // Mihon omits favorite from the wire when it is true (proto default),
-        // so only an explicit false means "not in library".
-        if (m.favorite === false) {
-          m.favorite = true;
-          stats.updated_favorites++;
-        }
-        // Preserve the user's existing category assignment for manga already in Mihon
-      } else {
-        const { title, author, cover, status } = deriveComicFields(comic);
-        const dateAdded = parseDateTimeToMs(
-          item.datetime_modifier || item.datetime_created || item.last_updatetime ||
-          comic.datetime_updated || comic.datetime_created,
-          Date.now()
-        );
-
-        const newManga = makeMangaRecord({
-          pw, title, author, cover, status, dateAdded,
-          favorite: true,
-          categories: targetCatOrder !== null ? [targetCatOrder] : []
-        });
-        mangaList.push(newManga);
-        mangaByPathWord.set(pwLower, newManga);
-        stats.new_manga_added++;
-      }
-    }
-
-    // 4. Merge Reading History
-    for (const bItem of historyList) {
-      const comic = bItem.comic || bItem;
-      const pw = await extractPathWord(bItem, comic, true);
-      if (!pw) continue;
-      const pwLower = pw.toLowerCase();
-
-      const chUuid = bItem.chapter_id || bItem.chapter_uuid || bItem.last_chapter_id ||
-        (bItem.chapter && (bItem.chapter.uuid || bItem.chapter.id));
-      const chName = repairMojibake(
-        bItem.chapter_name || bItem.last_chapter_name || (bItem.chapter && bItem.chapter.name) || "阅读历史"
-      ).trim() || "阅读历史";
-      const readTime = parseDateTimeToMs(
-        bItem.datetime_modifier || bItem.last_read_time || bItem.browse_time ||
-        bItem.datetime_updated || comic.datetime_updated || comic.datetime_created
-      );
-      const chUrl = chUuid ? `/comic/${pw}/chapter/${chUuid}` : `/comic/${pw}`;
-      const chTime = readTime !== null ? readTime : Date.now();
-
-      let m = mangaByPathWord.get(pwLower);
-      if (!m) {
-        if (!chUuid) continue;
-        const { title, author, cover, status } = deriveComicFields(comic);
-        m = makeMangaRecord({
-          pw, title, author, cover, status, dateAdded: chTime,
-          favorite: false,
-          categories: []
-        });
-        mangaList.push(m);
-        mangaByPathWord.set(pwLower, m);
-        stats.new_manga_added++;
-      }
-
-      if (!chUuid) continue;
+    function mergeChapterProgress(m, pw, chUuid, chName, explicitReadTime, fallbackReadTime) {
+      if (!chUuid) return;
+      const label = chName || "阅读历史";
+      const chUrl = `/comic/${pw}/chapter/${chUuid}`;
+      const effectiveNewTime = explicitReadTime !== null
+        ? explicitReadTime
+        : (fallbackReadTime !== null ? fallbackReadTime : Date.now());
 
       let historyUrl = null;
       let changed = false;
       if (m.chapters && m.chapters.length > 0) {
         const { byUuid, byNumber } = getChapterIndex(m);
         let targets = byUuid.get(chUuid) || [];
-        if (targets.length === 0 && chName !== "阅读历史") {
-          const chNum = parseChapterNumber(chName);
+        if (targets.length === 0 && label !== "阅读历史") {
+          const chNum = parseChapterNumber(label);
           if (chNum > 0) targets = byNumber.get(chNum) || [];
         }
         targets = preferCanonicalChapters(targets);
@@ -975,10 +1055,10 @@
       if (!historyUrl) {
         const chapter = makeChapterRecord({
           url: chUrl,
-          name: chName,
-          dateFetch: chTime,
-          dateUpload: chTime,
-          chapterNumber: parseChapterNumber(chName)
+          name: label,
+          dateFetch: effectiveNewTime,
+          dateUpload: effectiveNewTime,
+          chapterNumber: parseChapterNumber(label)
         });
         ownArray(m, "chapters").push(chapter);
         invalidateChapterIndex(m);
@@ -987,24 +1067,112 @@
         changed = true;
       }
 
-      if (readTime !== null) {
-        const history = ownArray(m, "history");
-        const historyKey = extractChapterUuidFromUrl(historyUrl);
-        const existingHist = history.find(h =>
-          h.url === historyUrl ||
-          (historyKey && extractChapterUuidFromUrl(h.url) === historyKey)
-        );
-        if (existingHist) {
-          if (readTime > toNumber(existingHist.lastRead)) {
-            existingHist.lastRead = readTime;
-            changed = true;
-          }
-        } else {
-          history.push({ url: historyUrl, lastRead: readTime, readDuration: 0 });
+      const history = ownArray(m, "history");
+      const historyKey = extractChapterUuidFromUrl(historyUrl);
+      const existingHist = history.find(h =>
+        h.url === historyUrl ||
+        (historyKey && extractChapterUuidFromUrl(h.url) === historyKey)
+      );
+      if (existingHist) {
+        // Only update an existing lastRead timestamp when the cloud payload
+        // carries an explicit reading timestamp (never comic.datetime_updated).
+        if (explicitReadTime !== null && explicitReadTime > toNumber(existingHist.lastRead)) {
+          existingHist.lastRead = explicitReadTime;
           changed = true;
         }
+      } else {
+        history.push({ url: historyUrl, lastRead: effectiveNewTime, readDuration: 0 });
+        changed = true;
       }
+
       if (changed) stats.updated_history++;
+    }
+
+    // 3. Merge Subscriptions
+    for (const item of subscriptions) {
+      const comic = item.comic || item;
+      const pw = await extractPathWord(item, comic, true);
+      if (!pw) continue;
+      const pwLower = pw.toLowerCase();
+
+      const { chUuid, chName } = extractChapterRef(item, comic);
+      const explicitReadTime = parseDateTimeToMs(extractExplicitReadTime(item));
+      const fallbackReadTime = parseDateTimeToMs(extractFallbackTime(item, comic));
+
+      if (mangaByPathWord.has(pwLower)) {
+        const m = mangaByPathWord.get(pwLower);
+        // Mihon omits favorite from the wire when it is true (proto default),
+        // so only an explicit false means "not in library".
+        if (m.favorite === false) {
+          m.favorite = true;
+          stats.updated_favorites++;
+        }
+        // Preserve the user's existing category assignment for manga already in Mihon
+        if (chUuid) {
+          mergeChapterProgress(m, pwLower, chUuid, chName, explicitReadTime, fallbackReadTime);
+        }
+      } else {
+        const { title, author, description, genre, cover, status } = deriveComicFields(comic);
+        const dateAdded = parseDateTimeToMs(
+          item.datetime_modifier || item.datetime_created || item.last_updatetime ||
+          comic.datetime_updated || comic.datetime_created,
+          Date.now()
+        );
+
+        const newManga = makeMangaRecord({
+          pw, title, author, description, genre, cover, status, dateAdded,
+          favorite: true,
+          categories: [...targetCatOrders]
+        });
+        if (chUuid) {
+          const label = chName || "阅读历史";
+          const chUrl = `/comic/${pwLower}/chapter/${chUuid}`;
+          const readTime = explicitReadTime !== null ? explicitReadTime : (fallbackReadTime !== null ? fallbackReadTime : dateAdded);
+          newManga.chapters.push(makeChapterRecord({
+            url: chUrl,
+            name: label,
+            dateFetch: readTime,
+            dateUpload: readTime,
+            chapterNumber: parseChapterNumber(label)
+          }));
+          newManga.history.push({ url: chUrl, lastRead: readTime, readDuration: 0 });
+          stats.chapters_marked_read++;
+          stats.updated_history++;
+        }
+        mangaList.push(newManga);
+        mangaByPathWord.set(pwLower, newManga);
+        stats.new_manga_added++;
+      }
+    }
+
+    // 4. Merge Reading History
+    for (const bItem of historyList) {
+      const comic = bItem.comic || bItem;
+      const pw = await extractPathWord(bItem, comic, true);
+      if (!pw) continue;
+      const pwLower = pw.toLowerCase();
+
+      const { chUuid, chName } = extractChapterRef(bItem, comic);
+      if (!chUuid) continue;
+
+      const explicitReadTime = parseDateTimeToMs(extractExplicitReadTime(bItem));
+      const fallbackReadTime = parseDateTimeToMs(extractFallbackTime(bItem, comic));
+      const chTime = explicitReadTime !== null ? explicitReadTime : (fallbackReadTime !== null ? fallbackReadTime : Date.now());
+
+      let m = mangaByPathWord.get(pwLower);
+      if (!m) {
+        const { title, author, description, genre, cover, status } = deriveComicFields(comic);
+        m = makeMangaRecord({
+          pw, title, author, description, genre, cover, status, dateAdded: chTime,
+          favorite: false,
+          categories: []
+        });
+        mangaList.push(m);
+        mangaByPathWord.set(pwLower, m);
+        stats.new_manga_added++;
+      }
+
+      mergeChapterProgress(m, pwLower, chUuid, chName, explicitReadTime, fallbackReadTime);
     }
 
     // 5. Register the CopyManga source so Mihon can resolve its name.
@@ -2006,7 +2174,7 @@
         setProgress("正在生成备份文件…", 95);
         const backup = await convertToMihonBackup(subs, hist, catName);
 
-        const timestamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 16);
+        const timestamp = formatLocalTimestamp();
         const filename = `copymanga_backup_${timestamp}.tachibk`;
         serializeAndDownloadTachibk(backup, filename);
 
@@ -2084,6 +2252,27 @@
     });
   }
 
+  function selectCopyMangaFavorites(backupManga) {
+    return (backupManga || []).filter(m =>
+      String(m.source) === String(DEFAULT_COPYMANGA_SOURCE_ID) && (m.favorite !== false)
+    );
+  }
+
+  function buildSubscribeTargets(targetMangaList, existingPwSet) {
+    const seen = new Set();
+    const toSubscribe = [];
+    for (const m of targetMangaList) {
+      const match = (m.url || "").match(/\/comic\/([^/?#]+)/);
+      const pw = match ? match[1].trim() : "";
+      if (!pw) continue;
+      const pwLower = pw.toLowerCase();
+      if (seen.has(pwLower) || existingPwSet.has(pwLower)) continue;
+      seen.add(pwLower);
+      toSubscribe.push({ pw, title: repairMojibake(m.title || pw) });
+    }
+    return toSubscribe;
+  }
+
   async function handleSyncToCloudFileSelected(e) {
     const file = e.target.files[0];
     e.target.value = '';
@@ -2102,12 +2291,8 @@
         const backupObj = decodeBackupFile(arrayBuffer);
         logMessage(`已读取本地备份（原有 ${backupObj.backupManga.length} 本漫画）`);
 
-        // 1. Filter CopyManga comics (by source ID or /comic/ URL pattern)
-        const targetMangaList = (backupObj.backupManga || []).filter(m => {
-          const isCopySource = String(m.source) === String(DEFAULT_COPYMANGA_SOURCE_ID);
-          const hasCopyUrl = m.url && m.url.includes('/comic/');
-          return (isCopySource || hasCopyUrl) && (m.favorite !== false);
-        });
+        // 1. Strictly filter CopyManga source favorites (never match other sources by /comic/ URL)
+        const targetMangaList = selectCopyMangaFavorites(backupObj.backupManga);
 
         if (targetMangaList.length === 0) {
           logMessage("备份文件中未找到属于拷贝漫画的收藏数据。");
@@ -2133,18 +2318,8 @@
         }
         logMessage(`云端书架已有 ${existingCloudSubs.length} 本漫画`);
 
-        // 3. Extract path_words for all target manga
-        const toSubscribe = [];
-        for (const m of targetMangaList) {
-          const match = (m.url || "").match(/\/comic\/([^/?#]+)/);
-          const pw = match ? match[1].trim() : "";
-          if (!pw) continue;
-          if (existingPwSet.has(pw.toLowerCase())) {
-            continue;
-          }
-          toSubscribe.push({ pw, title: repairMojibake(m.title || pw) });
-        }
-
+        // 3. Extract and deduplicate path_words for all target manga
+        const toSubscribe = buildSubscribeTargets(targetMangaList, existingPwSet);
         const skippedCount = targetMangaList.length - toSubscribe.length;
         if (toSubscribe.length === 0) {
           logMessage(`所有 ${targetMangaList.length} 本漫画均已在云端书架，无需重复订阅`);
@@ -2153,63 +2328,64 @@
 
         logMessage(`需订阅 ${toSubscribe.length} 本新漫画（跳过已存在 ${skippedCount} 本）`);
 
-        // 4. Batch subscribe loop with concurrency control & real-time progress
+        // 4. Batch subscribe loop with bounded concurrency, timeout, and retry
         let successCount = 0;
         let failCount = 0;
+        let completedCount = 0;
+        let cursor = 0;
         const totalToSub = toSubscribe.length;
+        const workerCount = Math.max(1, Math.min(CONFIG.SUBSCRIBE_CONCURRENCY, totalToSub));
 
-        for (let i = 0; i < totalToSub; i++) {
-          const item = toSubscribe[i];
-          const pct = 20 + Math.round(((i + 1) / totalToSub) * 75);
-          setProgress(`正在订阅 (${i + 1}/${totalToSub})：${item.title}…`, pct);
+        async function subscribeWorker() {
+          while (cursor < totalToSub) {
+            const idx = cursor++;
+            const item = toSubscribe[idx];
+            try {
+              const html = await requestWithRetry(
+                `/comic/${encodeURIComponent(item.pw)}`,
+                { headers: { 'Accept': 'text/html,application/xhtml+xml' }, method: 'GET' },
+                CONFIG.MAX_RETRIES,
+                { responseType: 'text' }
+              );
 
-          try {
-            // 4a. Fetch comic detail HTML to get UUID / comic_id
-            const htmlResp = await fetch(`/comic/${encodeURIComponent(item.pw)}`, {
-              headers: { 'Accept': 'text/html,application/xhtml+xml' }
-            });
-            if (!htmlResp.ok) {
-              throw new Error(`页面请求失败 (${htmlResp.status})`);
+              const uuidMatch = html.match(/collect\(\s*['"]([0-9a-fA-F-]{36})['"]\s*\)/) ||
+                                html.match(/["']comic_id["']\s*:\s*["']([0-9a-fA-F-]{36})["']/i) ||
+                                html.match(/data-id=["']([0-9a-fA-F-]{36})["']/i);
+              if (!uuidMatch || !uuidMatch[1]) {
+                throw new Error("未在页面中解析到 comic_id");
+              }
+              const comicId = uuidMatch[1];
+
+              await requestWithRetry(
+                '/api/v2/web/collect',
+                {
+                  method: 'POST',
+                  headers: {
+                    'Authorization': 'Token ' + token,
+                    'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8'
+                  },
+                  body: `comic_id=${encodeURIComponent(comicId)}&is_collect=1`
+                },
+                CONFIG.MAX_RETRIES,
+                { responseType: 'json', acceptZeroCode: true }
+              );
+
+              successCount++;
+              completedCount++;
+              logMessage(`[${completedCount}/${totalToSub}] 成功订阅：${item.title}`);
+            } catch (err) {
+              failCount++;
+              completedCount++;
+              logMessage(`[${completedCount}/${totalToSub}] 订阅失败：${item.title}（${err.message}）`);
             }
-            const html = await htmlResp.text();
 
-            // Extract comic_id (36-char uuid)
-            const uuidMatch = html.match(/collect\(\s*['"]([0-9a-fA-F-]{36})['"]\s*\)/) ||
-                              html.match(/["']comic_id["']\s*:\s*["']([0-9a-fA-F-]{36})["']/i) ||
-                              html.match(/data-id=["']([0-9a-fA-F-]{36})["']/i);
-            if (!uuidMatch || !uuidMatch[1]) {
-              throw new Error("未在页面中解析到 comic_id");
-            }
-            const comicId = uuidMatch[1];
-
-            // 4b. Send collect POST request
-            const postResp = await fetch('/api/v2/web/collect', {
-              method: 'POST',
-              headers: {
-                'Authorization': 'Token ' + token,
-                'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8'
-              },
-              body: `comic_id=${encodeURIComponent(comicId)}&is_collect=1`
-            });
-
-            if (!postResp.ok) {
-              throw new Error(`接口报错 (${postResp.status})`);
-            }
-            const postData = await postResp.json();
-            if (postData.code && postData.code !== 200 && postData.code !== 0) {
-              throw new Error(postData.message || `业务码 ${postData.code}`);
-            }
-
-            successCount++;
-            logMessage(`[${i + 1}/${totalToSub}] 成功订阅：${item.title}`);
-          } catch (err) {
-            failCount++;
-            logMessage(`[${i + 1}/${totalToSub}] 订阅失败：${item.title}（${err.message}）`);
+            const pct = 20 + Math.round((completedCount / totalToSub) * 75);
+            setProgress(`正在订阅 (${completedCount}/${totalToSub})：${item.title}…`, pct);
+            if (CONFIG.INTER_REQUEST_DELAY_MS > 0) await sleep(CONFIG.INTER_REQUEST_DELAY_MS);
           }
-
-          // Delay between requests
-          await sleep(CONFIG.INTER_REQUEST_DELAY_MS || 200);
         }
+
+        await Promise.all(Array.from({ length: workerCount }, () => subscribeWorker()));
 
         setProgress("批量订阅完成", 100);
         logMessage(`批量订阅完成：成功 ${successCount} 本, 失败 ${failCount} 本, 跳过已存在 ${skippedCount} 本`);
@@ -2275,10 +2451,35 @@
     observer.observe(document.body, { childList: true, subtree: true });
   }
 
-  if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', onInit);
-  } else {
-    onInit();
+  if (typeof globalThis !== 'undefined' && typeof globalThis.__C2M_TEST_HOOK__ === 'function') {
+    globalThis.__C2M_TEST_HOOK__({
+      PROTO_DEFINITION,
+      initProtobuf,
+      parseCategoryNames,
+      parseChapterNumber,
+      normalizeComicStatus,
+      repairMojibake,
+      stableFallbackKey,
+      extractChapterRef,
+      extractExplicitReadTime,
+      deriveComicFields,
+      fetchWithRetry,
+      convertToMihonBackup,
+      mergeWithLocalBackup,
+      selectCopyMangaFavorites,
+      buildSubscribeTargets,
+      formatLocalTimestamp,
+      DEFAULT_COPYMANGA_SOURCE_ID,
+      CONFIG,
+    });
+  }
+
+  if (typeof document !== 'undefined') {
+    if (document.readyState === 'loading') {
+      document.addEventListener('DOMContentLoaded', onInit);
+    } else {
+      onInit();
+    }
   }
 
 })();
